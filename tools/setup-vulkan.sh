@@ -15,20 +15,21 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 vulkan_fork="${PS5_VULKAN_FORK:-$root/../PS5_Vulkan}"
 mesa_fork="${PS5_MESA_FORK:-$root/../PS5_Mesa}"
-vulkan_revision=7f492b4c6f67a4e8c8c67a4272cfeef22abea9cc
-mesa_revision=75238ae4db3249803df3deeba47340f6de27962e
+vulkan_revision=b2c0dad70f52077d70a292fcf1dd15795146cdb0
+mesa_revision=3cd642bf1a5409a28dc04edaeb0c5aac92da9fc6
 vulkan="$root/.deps/native/ps5-vulkan"
 sdk="$root/.deps/native/ps5-payload-sdk"
 
 [[ -f $sdk/.ps5-sdk-revision ]] || { echo "run tools/setup-native-dependencies.sh first" >&2; exit 2; }
 [[ -d $vulkan/.git ]] || git clone -q --no-checkout "$vulkan_fork" "$vulkan"
-if [[ $(git -C "$vulkan" rev-parse -q --verify HEAD 2>/dev/null || true) != "$vulkan_revision" ]]; then
+# A fresh --no-checkout clone can already point at the pin without an index.
+if [[ ! -f $vulkan/.git/index || $(git -C "$vulkan" rev-parse -q --verify HEAD 2>/dev/null || true) != "$vulkan_revision" ]]; then
     # The pin may be on a branch the fork only tracks from GitHub: take every ref.
     git -C "$vulkan" cat-file -e "$vulkan_revision^{commit}" 2>/dev/null ||
         git -C "$vulkan" fetch -q "$vulkan_fork" '+refs/*:refs/fork/*'
     git -C "$vulkan" cat-file -e "$vulkan_revision^{commit}" 2>/dev/null ||
         { echo "the PS5_Vulkan fork at $vulkan_fork does not have $vulkan_revision" >&2; exit 2; }
-    git -C "$vulkan" checkout -q -f --detach "$vulkan_revision"
+    git -C "$vulkan" checkout -q --detach "$vulkan_revision"
 fi
 [[ -z $(git -C "$vulkan" status --porcelain --untracked-files=no) ]] ||
     { echo "error: $vulkan has local changes; it holds the pinned revision only" >&2; exit 2; }

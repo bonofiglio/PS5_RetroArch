@@ -282,6 +282,7 @@ int ps5_paths_start(void)
     setenv("MESA_SHADER_CACHE_DIR", image, 1);
     snprintf(image, sizeof(image), "%s/sce_sys/param.json", install_root);
     setenv("PS5VK_PARAM_JSON", image, 1);
+    setenv("PS5_VIDEOOUT_PARAM_JSON", image, 1);
     return 0;
 failed:
     if (log)
