@@ -56,6 +56,7 @@ fi
 required bash 'build orchestration'
 required make 'primary build entry point'
 required python3 'metadata, tests, and packaging helpers'
+required glslangValidator 'compile the Vulkan HDR10 fragment shader'
 required_one_of clang 'native host and target compilation' clang-18 clang
 required_one_of clang++ 'C++ host and target compilation' clang++-18 clang++
 required_one_of clang-format 'format validation' clang-format-18 clang-format

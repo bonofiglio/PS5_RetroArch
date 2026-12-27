@@ -200,7 +200,24 @@ if [[ -f $root/patches/series ]]; then
         sed -n 's/^  \([^:]*\): .*/\1/p')
 fi
 
+# 0144 is a unified diff against the configured port. Check both directions
+# so an unchanged rebuild leaves sources untouched and drift fails loudly.
+hdr_patch="$root/patches/retroarch/hdr10.patch"
+(
+    cd "$tree"
+    export GIT_CEILING_DIRECTORIES="${tree%/*}"
+    git apply --check --reverse "$hdr_patch" 2>/dev/null || git apply "$hdr_patch"
+)
+patched_files+=(gfx/common/vulkan_common.h gfx/common/vulkan_common.c
+    gfx/drivers/vulkan.c gfx/drivers_context/khr_display_ctx.c)
+
 mkdir -p "$obj"
+
+# Compile against RetroArch's own color transforms. Include the generated
+# words in the fingerprint so a shader-only edit also rebuilds vulkan.c.
+shaders="$tree/gfx/drivers/vulkan_shaders"
+glslangValidator --quiet -V -x -I"$shaders" "$root/tooling/hdr/ps5_hdr.frag" \
+    -o "$shaders/ps5_hdr.frag.inc"
 
 # Up-to-date is not "newer than the source". A flag changed here, or a feature
 # configure flipped, changes what every object should contain while every source
@@ -211,9 +228,9 @@ mkdir -p "$obj"
 # consumer must rebuild even when its own source file was not patched.
 fingerprint=$({
     printf '%s\n' "${defines[@]}" "${includes[@]}"
-    cat "$configured"
+    cat "$configured" "$shaders/ps5_hdr.frag.inc"
     # The menu drivers include this port's WebUI renderer headers directly.
-    cat "$root"/src/ps5_webui_qr*.h
+    cat "$root"/src/ps5_webui_qr*.h "$root/src/ps5_hdr.h"
     for name in "${patched_files[@]}"; do
         case "$name" in
             *.h|*.hpp) cat "$root/build/ra-conf/$name" ;;

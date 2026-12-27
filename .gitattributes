@@ -31,3 +31,4 @@ evidence/lapy-autostart/*.patch -whitespace
 
 # Unified patches retain blank context lines.
 tooling/swanstation/*.patch -whitespace
+patches/retroarch/*.patch -whitespace

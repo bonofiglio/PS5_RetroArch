@@ -861,7 +861,9 @@ static void ps5_core_option_default(struct core_option *option)
         "\n"
         "   if (     (type != VULKAN_TEXTURE_STAGING)\n"
         "         && (type != VULKAN_TEXTURE_READBACK))\n",
-        "if (request != format)",
+        # 0083 removes the format substitution. Both versions retain this
+        # prefix, so rerunning the patcher must not reinsert the old code.
+        "patches/series, 0014): a create-info may only ask",
     ),
     (
         # 0014 substitutes R8G8B8A8_UNORM for a format this driver cannot sample,
@@ -3157,7 +3159,7 @@ static void ps5_core_option_default(struct core_option *option)
     (
         # 0093: vulkan_init creates the HDR uniform buffer whenever the build
         # has VULKAN_HDR_SWAPCHAIN, but vulkan_free released it only when the
-        # context had HDR support, which this console's surface never reports.
+        # context had HDR support. Before 0144, VideoOut only advertised SDR.
         # One 256-byte host-visible buffer and its memory leaked on every video
         # driver init: two a core reload, seen as caller vulkan_create_buffer
         # in the driver's allocation registry after 0092 (2026-09-25). The
@@ -3178,7 +3180,7 @@ static void ps5_core_option_default(struct core_option *option)
         "      if (vk->context->flags & VK_CTX_FLAG_HDR_SUPPORT)\n"
         "      {\n"
         "         vulkan_destroy_hdr_buffer(vk->context->device, &vk->main_buffer);\n",
-        "patches/series, 0093): vulkan_init creates the",
+        "patches/series, 0093",
     ),
     (
         # 0094: a save state is written without stdio. This console's libc wrote

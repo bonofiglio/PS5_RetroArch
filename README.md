@@ -193,6 +193,10 @@ To adopt these defaults on an existing installation, change the listed options
 in the WebUI or **Quick Menu → Core Options**. Reset Core Options resets every
 option for that core, so use individual controls if you want to keep other choices.
 
+**HDR10** is off by default. If your display supports HDR, enable it in the
+PS5 video settings, restart RetroArch, then select
+**Settings → Video → HDR → Enable HDR**.
+
 <a id="shaders-filters-and-bezels"></a>
 
 ## <img src="webui/assets/fluent/image.svg" width="26" height="26" alt=""> Shaders, filters and bezels
@@ -332,6 +336,7 @@ Start with `bash tools/doctor.sh` for host-tool checks. You also need `curl`,
 `patch`, `pkg-config`, ELF utilities such as `readelf`, and working host C/C++
 compilers with sanitizer support for the tests. The target scripts currently use
 `/usr/bin/clang` through the SDK wrappers.
+Compiling the HDR shader requires `glslangValidator`.
 
 Prepare and build [PS5_Vulkan](https://github.com/mihawk-99/PS5_Vulkan) following
 its own instructions, normally as a sibling directory:

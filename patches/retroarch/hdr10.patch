@@ -1,0 +1,864 @@
+--- a/gfx/common/vulkan_common.h
++++ b/gfx/common/vulkan_common.h
+@@ -289,6 +289,8 @@
+    VK_CTX_FLAG_HAS_ACQUIRED_SWAPCHAIN       = (1 << 4),
+    /* Whether HDR colorspaces are supported by the instance */
+    VK_CTX_FLAG_HDR_SUPPORT                  = (1 << 5),
++   /* A failed HDR setup must not trigger a new swapchain on every frame. */
++   VK_CTX_FLAG_PS5_HDR_FAILED               = (1 << 6),
+ };
+ 
+ enum vulkan_emulated_mailbox_flags
+--- a/gfx/common/vulkan_common.c
++++ b/gfx/common/vulkan_common.c
+@@ -32,6 +32,7 @@
+ #endif
+ 
+ #include "vulkan_common.h"
++#include "ps5_hdr.h"
+ #include "../include/vulkan/vulkan.h"
+ #include "vksym.h"
+ #include <libretro_vulkan.h>
+@@ -54,6 +55,7 @@
+ /* TODO/FIXME - static globals */
+ static dylib_t                       vulkan_library;
+ static VkInstance                    cached_instance_vk;
++static bool                          cached_colorspace_vk;
+ static VkDevice                      cached_device_vk;
+ static retro_vulkan_destroy_device_t cached_destroy_device_vk;
+ 
+@@ -887,7 +889,7 @@
+    VkInstanceCreateInfo info        = *create_info;
+    VkInstance instance              = VK_NULL_HANDLE;
+    const char **instance_extensions = (const char**)malloc((info.enabledExtensionCount + 3
+-                                                          + ARRAY_SIZE(vulkan_optional_device_extensions)) * sizeof(const char *));
++                                                          + ARRAY_SIZE(vulkan_optional_instance_extensions)) * sizeof(const char *));
+    const char **instance_layers     = (const char**)malloc((info.enabledLayerCount     + 1)                * sizeof(const char *));
+ 
+    const char *required_extensions[3];
+@@ -1229,6 +1231,18 @@
+                best_refresh = mode->parameters.refreshRate;
+                best_mode    = mode->displayMode;
+             }
++         }
++         /* Retained HDR and SDR buffer sets can leave no free VideoOut
++          * indices for the requested size. Its first available mode is
++          * the largest usable one. Keep the user's choice for next launch. */
++         if (best_mode == VK_NULL_HANDLE && mode_count)
++         {
++            best_mode    = modes[0].displayMode;
++            *width       = modes[0].parameters.visibleRegion.width;
++            *height      = modes[0].parameters.visibleRegion.height;
++            best_refresh = modes[0].parameters.refreshRate;
++            fprintf(stderr, "video ps5: %ux%u unavailable, using %ux%u until restart\n",
++                  info->width, info->height, *width, *height);
+          }
+          vulkan_ps5_display_refresh_x1000 = best_refresh;
+       }
+@@ -2254,10 +2268,14 @@
+       }
+    }
+ 
+-   vkGetPhysicalDeviceSurfaceFormatsKHR(vk->context.gpu,
+-         vk->vk_surface, &format_count, NULL);
+-   vkGetPhysicalDeviceSurfaceFormatsKHR(vk->context.gpu,
+-         vk->vk_surface, &format_count, formats);
++   /* VideoOut can change between the count and fill queries. Give it
++    * the full array on a single query so the format list is coherent. */
++   format_count = ARRAY_SIZE(formats);
++   if (vkGetPhysicalDeviceSurfaceFormatsKHR(vk->context.gpu,
++            vk->vk_surface, &format_count, formats) != VK_SUCCESS)
++      return false;
++   video_driver_unset_hdr_support();
++   vk->context.flags &= ~VK_CTX_FLAG_HDR_ENABLE;
+ 
+    format.format = VK_FORMAT_UNDEFINED;
+    if (     format_count == 1
+@@ -2275,35 +2293,22 @@
+       }
+ 
+ #ifdef VULKAN_HDR_SWAPCHAIN
+-      if (vk->context.flags & VK_CTX_FLAG_HDR_SUPPORT)
+-      {
+-         if (settings->bools.video_hdr_enable)
+-            vk->context.flags |=  VK_CTX_FLAG_HDR_ENABLE;
+-         else
+-            vk->context.flags &= ~VK_CTX_FLAG_HDR_ENABLE;
+-
+-         video_driver_unset_hdr_support();
+-
++      if ((vk->context.flags & VK_CTX_FLAG_HDR_SUPPORT) &&
++            !(vk->context.flags & VK_CTX_FLAG_PS5_HDR_FAILED))
++      {
+          for (i = 0; i < format_count; i++)
+          {
+-            if (     (vulkan_is_hdr10_format(formats[i].format))
+-                  && (formats[i].colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT))
++            if (ps5_hdr10_pair(formats[i]))
+             {
+-               format = formats[i];
+                video_driver_set_hdr_support();
++               if (settings->bools.video_hdr_enable)
++                  format = formats[i];
+                break;
+             }
+          }
+-
+-         if (!vulkan_is_hdr10_format(format.format))
+-            vk->context.flags &= ~VK_CTX_FLAG_HDR_ENABLE;
+-      }
+-      else
+-      {
+-         vk->context.flags &= ~VK_CTX_FLAG_HDR_ENABLE;
+-      }
+-
+-      if (!(vk->context.flags & VK_CTX_FLAG_HDR_ENABLE))
++      }
++
++      if (format.format == VK_FORMAT_UNDEFINED)
+ #endif /* VULKAN_HDR_SWAPCHAIN */
+       {
+          for (i = 0; i < format_count; i++)
+@@ -2448,12 +2453,28 @@
+    info.pNext        = &fs_info;
+ #endif
+ 
+-   if (vkCreateSwapchainKHR(vk->context.device,
+-            &info, NULL, &vk->swapchain) != VK_SUCCESS)
++   vk->swapchain = VK_NULL_HANDLE;
++   vk->context.flags &= ~VK_CTX_FLAG_HAS_ACQUIRED_SWAPCHAIN;
++   const bool tried_hdr = ps5_hdr10_pair(format);
++   if (ps5_create_swapchain(vkCreateSwapchainKHR, vk->context.device, &info,
++            formats, format_count, &format, &vk->swapchain) != VK_SUCCESS)
+    {
+       RARCH_ERR("[Vulkan] Failed to create swapchain.\n");
+       return false;
+    }
++
++   /* Conversion follows the format that actually reached VideoOut. */
++   if (ps5_hdr10_pair(format))
++      vk->context.flags |= VK_CTX_FLAG_HDR_ENABLE;
++   else if (tried_hdr)
++   {
++      vk->context.flags |= VK_CTX_FLAG_PS5_HDR_FAILED;
++      video_driver_unset_hdr_support();
++   }
++   fprintf(stderr, "video ps5: HDR requested=%u available=%u output=%s %ux%u\n",
++         settings->bools.video_hdr_enable ? 1u : 0u, video_driver_supports_hdr() ? 1u : 0u,
++         ps5_hdr10_pair(format) ? "HDR10 BT.2020 PQ" : "SDR",
++         swapchain_size.width, swapchain_size.height);
+ 
+    vk->context.swapchain_width        = swapchain_size.width;
+    vk->context.swapchain_height       = swapchain_size.height;
+@@ -2643,8 +2664,14 @@
+ 
+    if (cached_instance_vk)
+    {
++      /* A cached instance skips extension negotiation. Preserve only the
++       * instance capability. The connected display is queried again. */
+       vk->context.instance = cached_instance_vk;
++      vk->context.flags &= ~(VK_CTX_FLAG_HDR_SUPPORT | VK_CTX_FLAG_PS5_HDR_FAILED);
++      if (cached_colorspace_vk)
++         vk->context.flags |= VK_CTX_FLAG_HDR_SUPPORT;
+       cached_instance_vk   = NULL;
++      cached_colorspace_vk = false;
+    }
+    else
+    {
+@@ -2744,6 +2771,7 @@
+    {
+       cached_device_vk         = vk->context.device;
+       cached_instance_vk       = vk->context.instance;
++      cached_colorspace_vk     = (vk->context.flags & VK_CTX_FLAG_HDR_SUPPORT) != 0;
+       cached_destroy_device_vk = vk->context.destroy_device;
+    }
+    else
+--- a/gfx/drivers_context/khr_display_ctx.c
++++ b/gfx/drivers_context/khr_display_ctx.c
+@@ -126,7 +126,9 @@
+       return false;
+    }
+ 
+-   if (khr->vk.flags & VK_DATA_FLAG_CREATED_NEW_SWAPCHAIN)
++   /* Creation clears CREATED_NEW_SWAPCHAIN before returning. Acquire the
++    * first image of the replacement before trying to draw to it. */
++   if (!(khr->vk.context.flags & VK_CTX_FLAG_HAS_ACQUIRED_SWAPCHAIN))
+       vulkan_acquire_next_image(&khr->vk);
+ 
+    khr->vk.context.flags      |=  VK_CTX_FLAG_INVALID_SWAPCHAIN;
+--- a/gfx/drivers/vulkan.c
++++ b/gfx/drivers/vulkan.c
+@@ -257,7 +257,7 @@
+ #ifdef VULKAN_HDR_SWAPCHAIN
+    struct
+    {
+-      struct vk_buffer  ubo;
++      vulkan_hdr_uniform_t params;
+       float             max_output_nits;
+       float             min_output_nits;
+       float             max_cll;
+@@ -2330,6 +2330,16 @@
+    return gfx_ctx;
+ }
+ 
++/* The HDR intermediate and screenshot target are shared between frames.
++ * Wait for the preceding shader/transfer read before clearing either one. */
++static const VkSubpassDependency ps5_hdr_dependency = {
++   .srcSubpass = VK_SUBPASS_EXTERNAL,
++   .dstSubpass = 0,
++   .srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
++   .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++   .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
++};
++
+ static void vulkan_init_render_pass(
+       vk_t *vk)
+ {
+@@ -2382,8 +2392,8 @@
+    rp_info.pAttachments         = &attachment;
+    rp_info.subpassCount         = 1;
+    rp_info.pSubpasses           = &subpass;
+-   rp_info.dependencyCount      = 0;
+-   rp_info.pDependencies        = NULL;
++   rp_info.dependencyCount      = (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE) ? 1 : 0;
++   rp_info.pDependencies        = &ps5_hdr_dependency;
+ 
+    vkCreateRenderPass(vk->context->device,
+          &rp_info, NULL, &vk->render_pass);
+@@ -2412,8 +2422,8 @@
+ 
+    /* We don't care about the initial layout as we'll overwrite contents anyway */
+    attachment.initialLayout     = VK_IMAGE_LAYOUT_UNDEFINED;
+-   /* After we're done rendering, automatically transition the image as a source for transfers */
+-   attachment.finalLayout       = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++   /* The explicit readback barrier below transitions this attachment. */
++   attachment.finalLayout       = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+ 
+    /* Color attachment reference */
+    color_ref.attachment         = 0;
+@@ -2441,11 +2451,12 @@
+    rp_info.pAttachments         = &attachment;
+    rp_info.subpassCount         = 1;
+    rp_info.pSubpasses           = &subpass;
+-   rp_info.dependencyCount      = 0;
+-   rp_info.pDependencies        = NULL;
+-
+-   vkCreateRenderPass(vk->context->device,
+-         &rp_info, NULL, &vk->readback_render_pass);
++   rp_info.dependencyCount      = (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE) ? 1 : 0;
++   rp_info.pDependencies        = &ps5_hdr_dependency;
++
++   if (vkCreateRenderPass(vk->context->device,
++            &rp_info, NULL, &vk->readback_render_pass) != VK_SUCCESS)
++      vk->readback_render_pass = VK_NULL_HANDLE;
+ }
+ 
+ static void vulkan_init_framebuffers(
+@@ -2563,9 +2574,9 @@
+ static void vulkan_init_pipelines(vk_t *vk)
+ {
+ #ifdef VULKAN_HDR_SWAPCHAIN
+-   static const uint32_t hdr_frag[] =
+-#include "vulkan_shaders/hdr.frag.inc"
+-      ;
++   static const uint32_t hdr_frag[] = {
++#include "vulkan_shaders/ps5_hdr.frag.inc"
++   };
+    static const uint32_t hdr_tonemap_frag[] =
+ #include "vulkan_shaders/hdr_tonemap.frag.inc"
+       ;
+@@ -2787,7 +2798,7 @@
+    vkDestroyShaderModule(vk->context->device, shader_stages[1].module, NULL);
+ 
+ #ifdef VULKAN_HDR_SWAPCHAIN
+-if (vk->context->flags & VK_CTX_FLAG_HDR_SUPPORT)
++if ((vk->context->flags & VK_CTX_FLAG_HDR_ENABLE) && vk->readback_render_pass)
+ {
+    blend_attachment.blendEnable = VK_FALSE;
+ 
+@@ -2796,11 +2807,13 @@
+    module_info.pCode            = hdr_frag;
+    shader_stages[1].stage       = VK_SHADER_STAGE_FRAGMENT_BIT;
+    shader_stages[1].pName       = "main";
+-   vkCreateShaderModule(vk->context->device,
+-         &module_info, NULL, &shader_stages[1].module);
+-
+-   vkCreateGraphicsPipelines(vk->context->device, vk->pipelines.cache,
+-         1, &pipe, NULL, &vk->pipelines.hdr);
++   if (vkCreateShaderModule(vk->context->device,
++            &module_info, NULL, &shader_stages[1].module) != VK_SUCCESS)
++      goto hdr_done;
++
++   if (vkCreateGraphicsPipelines(vk->context->device, vk->pipelines.cache,
++            1, &pipe, NULL, &vk->pipelines.hdr) != VK_SUCCESS)
++      vk->pipelines.hdr = VK_NULL_HANDLE;
+ 
+    /* Build display hdr pipelines. */
+    for (i = 4; i < 6; i++)
+@@ -2818,15 +2831,18 @@
+    module_info.pCode            = hdr_tonemap_frag;
+    shader_stages[1].stage       = VK_SHADER_STAGE_FRAGMENT_BIT;
+    shader_stages[1].pName       = "main";
+-   vkCreateShaderModule(vk->context->device,
+-         &module_info, NULL, &shader_stages[1].module);
++   if (vkCreateShaderModule(vk->context->device,
++            &module_info, NULL, &shader_stages[1].module) != VK_SUCCESS)
++      goto hdr_done;
+ 
+    pipe.renderPass = vk->readback_render_pass;
+-   vkCreateGraphicsPipelines(vk->context->device, vk->pipelines.cache,
+-         1, &pipe, NULL, &vk->pipelines.hdr_to_sdr);
++   if (vkCreateGraphicsPipelines(vk->context->device, vk->pipelines.cache,
++            1, &pipe, NULL, &vk->pipelines.hdr_to_sdr) != VK_SUCCESS)
++      vk->pipelines.hdr_to_sdr = VK_NULL_HANDLE;
+ 
+    vkDestroyShaderModule(vk->context->device, shader_stages[1].module, NULL);
+ 
++hdr_done:
+    pipe.renderPass = vk->render_pass;
+    blend_attachment.blendEnable = VK_TRUE;
+ }
+@@ -3143,12 +3159,15 @@
+          vk->pipelines.hdr, NULL);
+    vkDestroyPipeline(vk->context->device,
+          vk->pipelines.hdr_to_sdr, NULL);
++   vk->pipelines.hdr = VK_NULL_HANDLE;
++   vk->pipelines.hdr_to_sdr = VK_NULL_HANDLE;
+ }
+ #endif /* VULKAN_HDR_SWAPCHAIN */
+ 
+    for (i = 0; i < (int)ARRAY_SIZE(vk->display.pipelines); i++)
+       vkDestroyPipeline(vk->context->device,
+             vk->display.pipelines[i], NULL);
++   memset(vk->display.pipelines, 0, sizeof(vk->display.pipelines));
+ }
+ 
+ static void vulkan_deinit_framebuffers(vk_t *vk)
+@@ -3172,12 +3191,13 @@
+ static void vulkan_deinit_hdr_readback_render_pass(vk_t *vk)
+ {
+    vkDestroyRenderPass(vk->context->device, vk->readback_render_pass, NULL);
++   vk->readback_render_pass = VK_NULL_HANDLE;
+ }
+ 
+ static void vulkan_set_hdr_max_nits(void* data, float max_nits)
+ {
+    vk_t *vk                            = (vk_t*)data;
+-   vulkan_hdr_uniform_t* mapped_ubo    = (vulkan_hdr_uniform_t*)vk->hdr.ubo.mapped;
++   vulkan_hdr_uniform_t* mapped_ubo    = &vk->hdr.params;
+ 
+    vk->hdr.max_output_nits             = max_nits;
+    mapped_ubo->max_nits                = max_nits;
+@@ -3186,7 +3206,7 @@
+ static void vulkan_set_hdr_paper_white_nits(void* data, float paper_white_nits)
+ {
+    vk_t *vk                            = (vk_t*)data;
+-   vulkan_hdr_uniform_t* mapped_ubo    = (vulkan_hdr_uniform_t*)vk->hdr.ubo.mapped;
++   vulkan_hdr_uniform_t* mapped_ubo    = &vk->hdr.params;
+ 
+    mapped_ubo->paper_white_nits = paper_white_nits;
+ }
+@@ -3194,7 +3214,7 @@
+ static void vulkan_set_hdr_contrast(void* data, float contrast)
+ {
+    vk_t *vk                            = (vk_t*)data;
+-   vulkan_hdr_uniform_t* mapped_ubo    = (vulkan_hdr_uniform_t*)vk->hdr.ubo.mapped;
++   vulkan_hdr_uniform_t* mapped_ubo    = &vk->hdr.params;
+ 
+    mapped_ubo->contrast                = contrast;
+ }
+@@ -3202,23 +3222,37 @@
+ static void vulkan_set_hdr_expand_gamut(void* data, bool expand_gamut)
+ {
+    vk_t *vk                            = (vk_t*)data;
+-   vulkan_hdr_uniform_t* mapped_ubo    = (vulkan_hdr_uniform_t*)vk->hdr.ubo.mapped;
++   vulkan_hdr_uniform_t* mapped_ubo    = &vk->hdr.params;
+ 
+    mapped_ubo->expand_gamut     = expand_gamut ? 1.0f : 0.0f;
+ }
+ 
+-static void vulkan_set_hdr_inverse_tonemap(vk_t* vk, bool inverse_tonemap)
+-{
+-   vulkan_hdr_uniform_t* mapped_ubo = (vulkan_hdr_uniform_t*)vk->hdr.ubo.mapped;
+-
+-   mapped_ubo->inverse_tonemap      = inverse_tonemap ? 1.0f : 0.0f;
+-}
+-
+-static void vulkan_set_hdr10(vk_t* vk, bool hdr10)
+-{
+-   vulkan_hdr_uniform_t* mapped_ubo = (vulkan_hdr_uniform_t*)vk->hdr.ubo.mapped;
+-
+-   mapped_ubo->hdr10                = hdr10 ? 1.0f : 0.0f;
++/* A shader hotkey can change the active chain between frames. Inheriting
++ * a 10-bit render target does not imply the preset produces PQ values. */
++static bool ps5_set_hdr_source(vulkan_hdr_uniform_t *params, vulkan_filter_chain_t *chain)
++{
++   const struct video_shader *preset = chain ? vulkan_filter_chain_get_preset(chain) : NULL;
++   bool pq = chain && vulkan_filter_chain_emits_hdr10(chain);
++   bool linear = preset && preset->passes &&
++         vulkan_filter_chain_get_pass_rt_format(chain, preset->passes - 1) ==
++               VK_FORMAT_R16G16B16A16_SFLOAT;
++   params->inverse_tonemap = (linear || pq) ? 0.0f : 1.0f;
++   params->hdr10 = pq ? 0.0f : 1.0f;
++   return !pq;
++}
++
++/* Zero is selectable in the menu. Keep the shader's divisors finite
++ * without modifying the user's saved display settings. */
++static void ps5_limit_hdr_controls(vulkan_hdr_uniform_t *params)
++{
++   if (!(params->max_nits > 0.0f && params->max_nits <= 10000.0f))
++      params->max_nits = 1000.0f;
++   if (!(params->paper_white_nits > 0.0f))
++      params->paper_white_nits = 200.0f;
++   if (params->paper_white_nits > params->max_nits)
++      params->paper_white_nits = params->max_nits;
++   if (!(params->contrast >= 0.1f && params->contrast <= VIDEO_HDR_MAX_CONTRAST))
++      params->contrast = 0.1f;
+ }
+ #endif /* VULKAN_HDR_SWAPCHAIN */
+ 
+@@ -3259,44 +3293,6 @@
+       return false;
+    }
+ 
+-#ifdef VULKAN_HDR_SWAPCHAIN
+-   if (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
+-   {
+-      struct video_shader* shader_preset = vulkan_filter_chain_get_preset(
+-      vk->filter_chain_default);
+-      VkFormat rt_format = (shader_preset && shader_preset->passes)
+-         ? vulkan_filter_chain_get_pass_rt_format(vk->filter_chain_default, shader_preset->passes - 1)
+-         : VK_FORMAT_UNDEFINED;
+-      bool emits_hdr10 = shader_preset && shader_preset->passes && vulkan_filter_chain_emits_hdr10(vk->filter_chain_default);
+-
+-      if (vulkan_is_hdr10_format(rt_format))
+-      {
+-         /* If the last shader pass uses a RGB10A2 back buffer
+-          * and HDR has been enabled, assume we want to skip
+-          * the inverse tonemapper and HDR10 conversion.
+-          * If we just inherited HDR10 format based on backbuffer,
+-          * we would have used RGBA8, and thus we should do inverse tonemap as expected. */
+-         vulkan_set_hdr_inverse_tonemap(vk, !emits_hdr10);
+-         vulkan_set_hdr10(vk, !emits_hdr10);
+-         vk->flags |= VK_FLAG_SHOULD_RESIZE;
+-      }
+-      else if (rt_format == VK_FORMAT_R16G16B16A16_SFLOAT)
+-      {
+-         /* If the last shader pass uses a RGBA16 backbuffer
+-          * and HDR has been enabled, assume we want to
+-          * skip the inverse tonemapper */
+-         vulkan_set_hdr_inverse_tonemap(vk, false);
+-         vulkan_set_hdr10(vk, true);
+-         vk->flags |= VK_FLAG_SHOULD_RESIZE;
+-      }
+-      else
+-      {
+-         vulkan_set_hdr_inverse_tonemap(vk, true);
+-         vulkan_set_hdr10(vk, true);
+-      }
+-   }
+-#endif /* VULKAN_HDR_SWAPCHAIN */
+-
+    return true;
+ }
+ 
+@@ -3334,43 +3330,6 @@
+       return false;
+    }
+ 
+-#ifdef VULKAN_HDR_SWAPCHAIN
+-   if (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
+-   {
+-      struct video_shader* shader_preset = vulkan_filter_chain_get_preset(vk->filter_chain);
+-      VkFormat rt_format = (shader_preset && shader_preset->passes)
+-         ? vulkan_filter_chain_get_pass_rt_format(vk->filter_chain, shader_preset->passes - 1)
+-         : VK_FORMAT_UNDEFINED;
+-      bool emits_hdr10 = shader_preset && shader_preset->passes && vulkan_filter_chain_emits_hdr10(vk->filter_chain);
+-
+-      if (vulkan_is_hdr10_format(rt_format))
+-      {
+-         /* If the last shader pass uses a RGB10A2 back buffer
+-          * and HDR has been enabled, assume we want to skip
+-          * the inverse tonemapper and HDR10 conversion.
+-          * If we just inherited HDR10 format based on backbuffer,
+-          * we would have used RGBA8, and thus we should do inverse tonemap as expected. */
+-         vulkan_set_hdr_inverse_tonemap(vk, !emits_hdr10);
+-         vulkan_set_hdr10(vk, !emits_hdr10);
+-         vk->flags |= VK_FLAG_SHOULD_RESIZE;
+-      }
+-      else if (rt_format == VK_FORMAT_R16G16B16A16_SFLOAT)
+-      {
+-         /* If the last shader pass uses a RGBA16 backbuffer
+-          * and HDR has been enabled, assume we want to
+-          * skip the inverse tonemapper */
+-         vulkan_set_hdr_inverse_tonemap(vk, false);
+-         vulkan_set_hdr10(vk, true);
+-         vk->flags |= VK_FLAG_SHOULD_RESIZE;
+-      }
+-      else
+-      {
+-         vulkan_set_hdr_inverse_tonemap(vk, true);
+-         vulkan_set_hdr10(vk, true);
+-      }
+-   }
+-#endif /* VULKAN_HDR_SWAPCHAIN */
+-
+    return true;
+ }
+ 
+@@ -3480,9 +3439,9 @@
+ #ifdef VULKAN_HDR_SWAPCHAIN
+ static void vulkan_destroy_hdr_buffer(VkDevice device, struct vk_image *img)
+ {
++   vkDestroyFramebuffer(device, img->framebuffer, NULL);
+    vkDestroyImageView(device, img->view, NULL);
+    vkDestroyImage(device, img->image, NULL);
+-   vkDestroyFramebuffer(device, img->framebuffer, NULL);
+    vkFreeMemory(device, img->memory, NULL);
+    memset(img, 0, sizeof(*img));
+ }
+@@ -3534,11 +3493,8 @@
+          vulkan_filter_chain_free((vulkan_filter_chain_t*)vk->filter_chain_default);
+ 
+ #ifdef VULKAN_HDR_SWAPCHAIN
+-      /* Changed by this port (patches/series, 0093): vulkan_init creates the
+-       * uniform buffer with or without HDR support, so it is released the
+-       * same way. */
+-      if (vk->hdr.ubo.memory != VK_NULL_HANDLE)
+-         vulkan_destroy_buffer(vk->context->device, &vk->hdr.ubo);
++      /* The standalone uniform buffer from patches/series, 0093 is now
++       * part of each frame's upload arena. */
+       if (vk->context->flags & VK_CTX_FLAG_HDR_SUPPORT)
+       {
+          vulkan_destroy_hdr_buffer(vk->context->device, &vk->main_buffer);
+@@ -3877,9 +3833,7 @@
+    vulkan_set_viewport(vk, temp_width, temp_height, false, true);
+ 
+ #ifdef VULKAN_HDR_SWAPCHAIN
+-   vk->hdr.ubo                  = vulkan_create_buffer(vk->context, sizeof(vulkan_hdr_uniform_t), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+-
+-   mapped_ubo                   = (vulkan_hdr_uniform_t*)vk->hdr.ubo.mapped;
++   mapped_ubo                   = &vk->hdr.params;
+ 
+    mapped_ubo->mvp              = vk->mvp_no_rot;
+    mapped_ubo->max_nits         = settings->floats.video_hdr_max_nits;
+@@ -3907,7 +3861,7 @@
+ 
+       vulkan_init_render_pass(vk);
+ #ifdef VULKAN_HDR_SWAPCHAIN
+-      if (vk->context->flags & VK_CTX_FLAG_HDR_SUPPORT)
++      if (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
+          vulkan_init_hdr_readback_render_pass(vk);
+ #endif
+       vulkan_init_framebuffers(vk);
+@@ -3978,11 +3932,6 @@
+             video->is_threaded,
+             FONT_DRIVER_RENDER_VULKAN_API);
+ 
+-   /* The MoltenVK driver needs this, particularly after driver reinit
+-      Also it is required for HDR to not break during reinit, while not ideal it
+-      is the simplest solution unless reinit tracking is done */
+-   vk->flags |= VK_FLAG_SHOULD_RESIZE;
+-
+    vulkan_init_readback(vk, settings->bools.video_gpu_record);
+    return vk;
+ 
+@@ -4003,6 +3952,8 @@
+    slock_unlock(vk->context->queue_lock);
+ #endif
+    vulkan_deinit_pipelines(vk);
++   vulkan_destroy_hdr_buffer(vk->context->device, &vk->main_buffer);
++   vulkan_destroy_hdr_buffer(vk->context->device, &vk->readback_image);
+    vulkan_deinit_framebuffers(vk);
+    vulkan_deinit_descriptor_pool(vk);
+    vulkan_deinit_textures(vk);
+@@ -4025,7 +3976,7 @@
+ 
+       vulkan_init_render_pass(vk);
+ #ifdef VULKAN_HDR_SWAPCHAIN
+-      if (vk->context->flags & VK_CTX_FLAG_HDR_SUPPORT)
++      if (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
+          vulkan_init_hdr_readback_render_pass(vk);
+ #endif
+       vulkan_init_framebuffers(vk);
+@@ -4080,12 +4031,13 @@
+    filter_info.format               = vk->context->swapchain_format;
+    filter_info.render_pass          = vk->render_pass;
+    filter_info.num_indices          = vk->context->num_swapchain_images;
+-   if (
+-       !vulkan_filter_chain_update_swapchain_info(
+-          (vk->filter_chain) ? vk->filter_chain : vk->filter_chain_default,
+-          &filter_info)
+-      )
++   /* A shader hotkey can reactivate either chain after an HDR switch. */
++   if (vk->filter_chain &&
++         !vulkan_filter_chain_update_swapchain_info(vk->filter_chain, &filter_info))
+       RARCH_ERR("[Vulkan] Failed to update filter chain info.\n");
++   if (vk->filter_chain_default && vk->filter_chain_default != vk->filter_chain &&
++         !vulkan_filter_chain_update_swapchain_info(vk->filter_chain_default, &filter_info))
++      RARCH_ERR("[Vulkan] Failed to update default filter chain info.\n");
+ }
+ 
+ static void vulkan_set_nonblock_state(void *data, bool state,
+@@ -4615,7 +4567,7 @@
+ }
+ #endif
+ 
+-static void vulkan_init_render_target(struct vk_image* image, uint32_t width, uint32_t height, VkFormat format, VkRenderPass render_pass, vulkan_context_t* ctx)
++static bool vulkan_init_render_target(struct vk_image* image, uint32_t width, uint32_t height, VkFormat format, VkRenderPass render_pass, vulkan_context_t* ctx)
+ {
+    VkMemoryRequirements mem_reqs;
+    VkImageCreateInfo image_info;
+@@ -4647,7 +4599,8 @@
+    image_info.pQueueFamilyIndices  = NULL;
+    image_info.initialLayout        = VK_IMAGE_LAYOUT_UNDEFINED;
+ 
+-   vkCreateImage(ctx->device, &image_info, NULL, &image->image);
++   if (vkCreateImage(ctx->device, &image_info, NULL, &image->image) != VK_SUCCESS)
++      goto error;
+    vulkan_debug_mark_image(ctx->device, image->image);
+    vkGetImageMemoryRequirements(ctx->device, image->image, &mem_reqs);
+    alloc.sType                     = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+@@ -4658,10 +4611,12 @@
+          mem_reqs.memoryTypeBits,
+          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+ 
+-   vkAllocateMemory(ctx->device, &alloc, NULL, &image->memory);
++   if (vkAllocateMemory(ctx->device, &alloc, NULL, &image->memory) != VK_SUCCESS)
++      goto error;
+    vulkan_debug_mark_memory(ctx->device, image->memory);
+ 
+-   vkBindImageMemory(ctx->device, image->image, image->memory, 0);
++   if (vkBindImageMemory(ctx->device, image->image, image->memory, 0) != VK_SUCCESS)
++      goto error;
+ 
+    /* Create an image view which we can render into. */
+    view.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+@@ -4680,7 +4635,8 @@
+    view.subresourceRange.baseArrayLayer = 0;
+    view.subresourceRange.layerCount     = 1;
+ 
+-   vkCreateImageView(ctx->device, &view, NULL, &image->view);
++   if (vkCreateImageView(ctx->device, &view, NULL, &image->view) != VK_SUCCESS)
++      goto error;
+ 
+    /* Create the framebuffer */
+    info.sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+@@ -4693,16 +4649,54 @@
+    info.height          = ctx->swapchain_height;
+    info.layers          = 1;
+ 
+-   vkCreateFramebuffer(ctx->device, &info, NULL, &image->framebuffer);
++   if (vkCreateFramebuffer(ctx->device, &info, NULL, &image->framebuffer) != VK_SUCCESS)
++      goto error;
++   return true;
++
++error:
++   vulkan_destroy_hdr_buffer(ctx->device, image);
++   return false;
++}
++
++/* Called before taking any per-frame pointers, including on the first frame
++ * after starting a core or creating a replacement swapchain. */
++static bool ps5_prepare_hdr(vk_t *vk)
++{
++   vulkan_context_t *ctx = vk->context;
++   if (!(ctx->flags & VK_CTX_FLAG_HDR_ENABLE) || vk->main_buffer.image)
++      return true;
++
++   if (vk->pipelines.hdr && vk->pipelines.hdr_to_sdr &&
++       vulkan_init_render_target(&vk->main_buffer, ctx->swapchain_width, ctx->swapchain_height,
++             ctx->swapchain_format, vk->render_pass, ctx) &&
++       vulkan_init_render_target(&vk->readback_image, ctx->swapchain_width, ctx->swapchain_height,
++             VK_FORMAT_B8G8R8A8_UNORM, vk->readback_render_pass, ctx))
++      return true;
++
++   fprintf(stderr, "video ps5: HDR render targets unavailable, reverting to SDR\n");
++   ctx->flags |= VK_CTX_FLAG_PS5_HDR_FAILED | VK_CTX_FLAG_INVALID_SWAPCHAIN;
++   if (!vk->ctx_driver->set_resize || !vk->ctx_driver->set_resize(vk->ctx_data,
++            ctx->swapchain_width, ctx->swapchain_height))
++      return false;
++   vulkan_check_swapchain(vk);
++   return !(ctx->flags & VK_CTX_FLAG_HDR_ENABLE);
+ }
+ 
+ static void vulkan_run_hdr_pipeline(VkPipeline pipeline, VkRenderPass render_pass, const struct vk_image* source_image, struct vk_image* render_target, vk_t* vk)
+ {
+-   vulkan_hdr_uniform_t* mapped_ubo = (vulkan_hdr_uniform_t*)vk->hdr.ubo.mapped;
++   vulkan_hdr_uniform_t* mapped_ubo = &vk->hdr.params;
+    VkRenderPassBeginInfo rp_info;
+    VkClearValue clear_color;
+ 
+-   mapped_ubo->mvp                  = vk->mvp_no_rot;
++   /* Use the fence-protected per-frame upload arena. The controls can
++    * be edited by the menu while a previous frame is still on the GPU. */
++   struct vk_buffer_range uniforms;
++   if (!vulkan_buffer_chain_alloc(vk->context, &vk->chain->ubo, sizeof(*mapped_ubo), &uniforms))
++      return;
++   vulkan_hdr_uniform_t snapshot = *mapped_ubo;
++   snapshot.mvp = vk->mvp_no_rot;
++   ps5_limit_hdr_controls(&snapshot);
++   memcpy(uniforms.data, &snapshot, sizeof(snapshot));
+ 
+    rp_info.sType                    = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rp_info.pNext                    = NULL;
+@@ -4744,9 +4738,9 @@
+       VULKAN_SET_UNIFORM_BUFFER(vk->context->device,
+             set,
+             0,
+-            vk->hdr.ubo.buffer,
+-            0,
+-            vk->hdr.ubo.size);
++            uniforms.buffer,
++            uniforms.offset,
++            sizeof(*mapped_ubo));
+ 
+       image_info.sampler              = vk->samplers.nearest;
+       image_info.imageView            = source_image->view;
+@@ -4845,6 +4839,8 @@
+    /* patches/series, 0056: time the video callback through swap. */
+    extern void ps5_vulkan_profile_begin(void);
+    extern void ps5_vulkan_profile_end(void);
++   if (!ps5_prepare_hdr(vk))
++      return false;
+    ps5_vulkan_profile_begin();
+    ps5_mark_vulkan_frame();
+    /* Added by this port (patches/series, 0046): why the menu branch did or
+@@ -5007,7 +5003,10 @@
+    /* Fast toggle shader filter chain logic */
+    filter_chain = vk->filter_chain;
+ 
+-   if (!video_info->shader_active && vk->filter_chain != vk->filter_chain_default)
++   /* Do not present PQ pixels on SDR if HDR was requested but refused. */
++   bool fallback = video_info->hdr_enable && !(vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
++         && filter_chain && vulkan_filter_chain_emits_hdr10(filter_chain);
++   if ((!video_info->shader_active || fallback) && vk->filter_chain != vk->filter_chain_default)
+    {
+       if (!vk->filter_chain_default)
+          vulkan_init_default_filter_chain(vk);
+@@ -5022,9 +5021,8 @@
+       filter_chain = vk->filter_chain_default;
+ 
+ #ifdef VULKAN_HDR_SWAPCHAIN
+-   use_main_buffer                               =
+-         ( vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
+-      && (!filter_chain || !vulkan_filter_chain_emits_hdr10(filter_chain));
++   use_main_buffer = (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE) &&
++         ps5_set_hdr_source(&vk->hdr.params, filter_chain);
+ #endif /* VULKAN_HDR_SWAPCHAIN */
+ 
+    /* Bookkeeping on start of frame. */
+@@ -5753,35 +5751,20 @@
+             readback_source = &vk->readback_image;
+          }
+ #endif /* VULKAN_HDR_SWAPCHAIN */
+-         /* We cannot safely read back from an image which
+-          * has already been presented as we need to
+-          * maintain the PRESENT_SRC_KHR layout.
+-          *
+-          * If we're reading back,
+-          * perform the readback before presenting.
+-          */
+-         VULKAN_IMAGE_LAYOUT_TRANSITION(
+-               vk->cmd,
+-               backbuffer->image,
+-               backbuffer_layout,
+-               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+-               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+-               VK_ACCESS_TRANSFER_READ_BIT,
+-               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+-               VK_PIPELINE_STAGE_TRANSFER_BIT);
+-
++         /* HDR readback writes a separate BGRA8 image. Transition the
++          * image we actually copy, then present only the swapchain image. */
++         VULKAN_IMAGE_LAYOUT_TRANSITION(vk->cmd, readback_source->image,
++               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
++               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+          vulkan_readback(vk, readback_source);
+ 
+-         /* Prepare for presentation after transfers are complete. */
+-         VULKAN_IMAGE_LAYOUT_TRANSITION(
+-               vk->cmd,
+-               backbuffer->image,
+-               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+-               VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+-               0,
+-               VK_ACCESS_MEMORY_READ_BIT,
+-               VK_PIPELINE_STAGE_TRANSFER_BIT,
+-               VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
++         if (readback_source == backbuffer)
++            backbuffer_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++         VULKAN_IMAGE_LAYOUT_TRANSITION(vk->cmd, backbuffer->image,
++               backbuffer_layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++               VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0,
++               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+ 
+          vk->flags &= ~VK_FLAG_READBACK_PENDING;
+       }
+@@ -5915,51 +5898,23 @@
+    /* Handle spurious swapchain invalidations as soon as we can,
+     * i.e. right after swap buffers. */
+ #ifdef VULKAN_HDR_SWAPCHAIN
+-   bool video_hdr_enable = video_driver_supports_hdr() && video_info->hdr_enable;
+-   if (       (vk->flags & VK_FLAG_SHOULD_RESIZE)
+-         || (((vk->context->flags & VK_CTX_FLAG_HDR_ENABLE) > 0)
+-         != video_hdr_enable))
++   bool hdr_change = (video_driver_supports_hdr() && video_info->hdr_enable)
++      != ((vk->context->flags & VK_CTX_FLAG_HDR_ENABLE) != 0);
++   if (hdr_change)
++      vk->context->flags |= VK_CTX_FLAG_INVALID_SWAPCHAIN;
++   if ((vk->flags & VK_FLAG_SHOULD_RESIZE) || hdr_change)
+ #else
+    if (vk->flags & VK_FLAG_SHOULD_RESIZE)
+ #endif /* VULKAN_HDR_SWAPCHAIN */
+    {
+-#ifdef VULKAN_HDR_SWAPCHAIN
+-      if (video_hdr_enable)
+-      {
+-         vk->context->flags |= VK_CTX_FLAG_HDR_ENABLE;
+-#ifdef HAVE_THREADS
+-         slock_lock(vk->context->queue_lock);
+-#endif
+-         vkQueueWaitIdle(vk->context->queue);
+-#ifdef HAVE_THREADS
+-         slock_unlock(vk->context->queue_lock);
+-#endif
+-         vulkan_destroy_hdr_buffer(vk->context->device, &vk->main_buffer);
+-         vulkan_destroy_hdr_buffer(vk->context->device, &vk->readback_image);
+-      }
+-      else
+-         vk->context->flags &= ~VK_CTX_FLAG_HDR_ENABLE;
+-
+-#endif /* VULKAN_HDR_SWAPCHAIN */
+-
+-      gfx_ctx_mode_t mode;
+-      mode.width  = width;
+-      mode.height = height;
+-
+-      if (vk->ctx_driver->set_resize)
+-         vk->ctx_driver->set_resize(vk->ctx_data, mode.width, mode.height);
+-
+-#ifdef VULKAN_HDR_SWAPCHAIN
+-      if (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
+-      {
+-         /* Create intermediary buffer to render filter chain output to */
+-         vulkan_init_render_target(&vk->main_buffer, video_width, video_height,
+-                                  vk->context->swapchain_format, vk->render_pass, vk->context);
+-         /* Create image for readback target in bgra8 format */
+-         vulkan_init_render_target(&vk->readback_image, video_width, video_height,
+-                                    VK_FORMAT_B8G8R8A8_UNORM, vk->readback_render_pass, vk->context);
+-      }
+-#endif /* VULKAN_HDR_SWAPCHAIN */
++      /* Change encoding by recreating the swapchain. Only a successful
++       * negotiation may enable PQ. The display extent is independent of
++       * the dimensions of the last frame the core submitted. */
++      if (vk->ctx_driver->set_resize &&
++          !vk->ctx_driver->set_resize(vk->ctx_data,
++                vk->context->swapchain_width, vk->context->swapchain_height))
++         return false;
++
+       vk->flags &= ~VK_FLAG_SHOULD_RESIZE;
+    }
+ 
